@@ -35,6 +35,8 @@ export interface SendResult {
 }
 
 let supported: boolean | null = null;
+/** Whether `worker-start` can keep a worker open, take a long task and replay a request: an Orca that closes workers. */
+let ownsWorkers = false;
 /** The adapter the cached answer is about; a second adapter starts a fresh probe rather than inheriting it. */
 let probedFor: OrcaAdapter | null = null;
 /** Bumped by every reset: a probe an earlier session started can't answer for the one now running. */
@@ -47,15 +49,21 @@ export function orchestrationSupported(adapter?: OrcaAdapter): boolean {
   return adapter ? (probedFor === adapter ? supported ?? false : false) : supported ?? false;
 }
 
+export function workerStartSupported(adapter: OrcaAdapter): boolean {
+  return orchestrationSupported(adapter) && ownsWorkers;
+}
+
 /** Asks the CLI once whether it has `orchestration worker-start`; cached for the adapter's lifetime. */
 export async function detectOrchestration(adapter: OrcaAdapter): Promise<boolean> {
   if (probedFor === adapter && supported !== null) return supported;
   const asked = generation;
   // Help prints text, not JSON: ask for the exit code, not a parsed answer.
-  const answer = await adapter.rawCli(["orchestration", "worker-start", "--help"], 20_000).then(() => true, () => false);
+  const help = await adapter.rawCli(["orchestration", "worker-start", "--help"], 20_000).then(String, () => null);
+  const answer = help !== null;
   // A session that was reset (or replaced) while the probe ran doesn't get the answer kept.
   if (asked !== generation) return false;
   supported = answer;
+  ownsWorkers = ["--keep-open", "--full", "--spec-file", "--retry-request"].every((flag) => help?.includes(flag));
   probedFor = adapter;
   return answer;
 }

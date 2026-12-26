@@ -95,6 +95,7 @@ function delegationRules(team: Team): string[] {
     "3. 涉及相同檔案的部分交給同一個角色，或者等第一個完成後再委派第二個。",
     `4. 結束你的回合：不要停在指令裡等成員。所有成員完成、有成員傳訊息給你或需要使用者處理（權限請求）時，外掛會傳訊息給你。屆時執行 \`${T.wait}\`，它會立即回傳結果。結果不完整或有錯時，用 \`${T.send}\` 追問，然後再次結束回合。`,
     "5. 回報每個角色做了什麼、檢查了什麼、還剩什麼。你收集完結果後的回覆會記錄為這一批的總結。",
+    `6. Orca 支援時，聊天成員由 Orca 親自啟動：交卷（worker_done）和提問由 Orca 直接送進你的對話（提問用 \`orca orchestration reply --id <msg> --body '<answer>'\` 回覆），交卷約兩分鐘後自動關閉；返工照樣派，會接著原對話。提前關閉、留著、停掉：\`orca orchestration worker-release\`、\`worker-keep-open\`、\`worker-stop\`，加 \`--dispatch <id>\`（派單號看 \`${T.status}\`）。回覆寫「未確認」時，先看過那個對話，再帶 \`retryUnconfirmed: true\` 重派。`,
   ];
 }
 

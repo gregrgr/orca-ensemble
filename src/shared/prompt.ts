@@ -82,6 +82,7 @@ function delegationRules(team: Team): string[] {
     "3. Give parts that touch the same files to one role, or delegate the second after the first has finished.",
     `4. End your turn: never sit in a command waiting for members. The plugin messages you when every member has finished, when a member writes to you or needs the user (a permission prompt). Then run \`${T.wait}\`, which returns at once with the results. When a result is incomplete or wrong, follow up with \`${T.send}\` and end your turn again.`,
     "5. Report what each role did, what was checked and what is left. Your reply after collecting the results is recorded as the batch's summary.",
+    `6. When Orca supports it, it starts chat members itself: their hand-ins (worker_done) and questions arrive in your chat straight from Orca (answer a question with \`orca orchestration reply --id <msg> --body '<answer>'\`), and each closes about two minutes after handing in; give rework as usual, it continues the same chat. To close one early, keep it or stop it: \`orca orchestration worker-release\`, \`worker-keep-open\` or \`worker-stop\`, with \`--dispatch <id>\` (ids in \`${T.status}\`). When a reply says NOT CONFIRMED, look at that chat before giving the role work again with \`retryUnconfirmed: true\`.`,
   ];
 }
 

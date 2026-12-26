@@ -8,7 +8,7 @@ import {
   MAX_ROUNDS, MEMBER_POST_KINDS, memberName, memberOf, memberTitle, nextStep, pathsOverlap, pendingPlans, rejectTask, releaseClaims, releaseTask,
   retireMember, retireRole, resolveHandoff, reviewPlan, returnToLead, roundComplete, runFinished, runSummary, startBatch, startRound, submitPlan, summarizeBatch, summarizeSwarm, taskBoardText, taskDetail, taskOf,
   taskReady, TO_ALL, touchMember, undeliveredHandoffs, undeliveredVerdicts, unstaffedRoles, updateMember, updateTasks, upsertMember, wakeMembers, workingMembers, mayTake,
-  boardPage, type BoardTask, type Brief, type Handoff, type NewTask, type PendingBrief, type Run, type RunMember, type TaskChange,
+  boardPage, unfinishedRow, type BoardTask, type Brief, type Handoff, type NewTask, type PendingBrief, type Run, type RunMember, type TaskChange,
 } from "../shared/collab";
 import { logEvents, type FlowParty, type NewEvent } from "../shared/flow";
 import { allowsMode, effectiveMode, inLanguage, isChinese, isPromptLanguage, LEAD_TOOLS, MEMBER_TOOLS, MODE_SPECS, PLUGIN_MESSAGE_PREFIX, TEAM_BIN, type CollabMode, type PromptLanguage, type TeamMode } from "../shared/modes";
@@ -21,7 +21,8 @@ import { isAbsolute, join } from "node:path";
 import { chatSessionId, isChatHandle, resolvePiModel, surfaceOf, type Surface } from "../shared/agents";
 import { LaunchRefused, type LaunchNote, type OrcaAdapter } from "./adapter";
 import { asCaller, type Caller as ShellCaller } from "./caller";
-import { detectOrchestration, Orchestra, resetOrchestrationSupport } from "./orchestra";
+import { detectOrchestration, Orchestra, resetOrchestrationSupport, workerStartSupported } from "./orchestra";
+import { Owned, type Order } from "./owned";
 import { asActor, newLaunchId, type LeadSession, type SessionRole, type Store } from "./store";
 import { claudeTranscript, claudeTurn, isOrcaMail, lastReplyFromScreen, orcaConversation, ownerWords, typedAfter, userMessagesAfter } from "./transcripts";
 
@@ -71,6 +72,8 @@ function defineTool<S extends z.ZodTypeAny>(tool: ToolDef<S>): ToolDef {
 
 let adapterRef: OrcaAdapter | null = null;
 const orca = (): OrcaAdapter => adapterRef!;
+/** Members Orca starts itself; everything about them lives there. */
+let owned: Owned;
 let store: Store = null as unknown as Store;
 
 /** Reads a team for a lead: its team file again (edits apply), a preset, or the copy taken when the session started. */
@@ -82,6 +85,7 @@ let orchestra: Orchestra | null = null;
 export function initCollaboration(adapter: OrcaAdapter, runs: Store, readTeam: typeof readTeamRef, teamBin = "agent-team", teamShim: string | null = null): void {
   adapterRef = adapter;
   store = runs;
+  owned = new Owned(adapter, runs);
   readTeamRef = readTeam;
   orchestra = new Orchestra(adapter, (leadId) => store.lead(leadId)?.terminalId ?? null);
   // A probe belongs to the Orca it asked: a second init (another Orca, or a test) asks again.
@@ -277,6 +281,15 @@ async function reusableMember(leadId: string, spec: MemberSpec): Promise<string 
     busy = true;
   }
   return busy ? "busy" : null;
+}
+
+/** Whether Orca starts this role's member itself: a delegation chat, on an Orca that keeps workers open. */
+async function ownedRole(leadId: string, spec: MemberSpec): Promise<boolean> {
+  if (surfaceOf(spec) !== "chat" || spec.openCodeAgent) return false;
+  // Once Orca started a member for the role, it stays so, even if Orca can't be probed now: no second one the old way.
+  if (owned.latest(leadId, { role: spec.name })) return true;
+  // And a role's idle member from before goes on the way it was started.
+  return (await detectOrchestration(orca())) && workerStartSupported(orca()) && (await reusableMember(leadId, spec)) === null;
 }
 
 /**
@@ -527,7 +540,8 @@ function closeRunForEndedLead(run: Run, stamp: string): Run {
   if (run.status !== "active") return run;
   const note = inLanguage(run.language, "Lead session ended.", "协调器会话已结束。", "協調者工作階段已結束。");
   let next = run;
-  for (const member of workingMembers(next)) {
+  // A member Orca started stays as its dispatch says: its work goes on there.
+  for (const member of workingMembers(next).filter((entry) => !owned.owns(run, entry.agentId))) {
     const report = reports.get(member.agentId);
     reports.delete(member.agentId);
     next = finishMember(next, member.agentId, report !== undefined ? "completed" : "failed", report ?? note, stamp);
@@ -582,7 +596,8 @@ async function endLead(terminalId: string, reason: "user" | "gone" = "user"): Pr
 async function closeActive(leadId: string, lang: PromptLanguage): Promise<string | null> {
   const active = store.leadRun(leadId, true);
   if (!active) return null;
-  if (!roundComplete(active) && active.members.length) {
+  // Members at work only: a start Orca never confirmed has none, and doesn't hold a new run back.
+  if (workingMembers(active).length) {
     const working = workingMembers(active).map((member) => member.title).join(", ");
     const modeZh = active.mode === "team" ? "团队" : active.mode === "swarm" ? "蜂群" : "委派";
     const modeHant = active.mode === "team" ? "團隊" : active.mode === "swarm" ? "蜂群" : "委派";
@@ -964,7 +979,7 @@ async function reconcile(runId: string, advanceRun = true): Promise<void> {
   const workspaceId = store.lead(run.leadAgentId)?.workspaceId ?? null;
   if (workingMembers(run).length) await refreshAgents(workspaceId);
   for (const member of workingMembers(run)) {
-    if (Date.now() - Date.parse(member.dispatchedAt) < 30_000) continue;
+    if (owned.owns(run, member.agentId) || Date.now() - Date.parse(member.dispatchedAt) < 30_000) continue;
     // Orca's orchestration supervises the member: the dispatch's state is the answer, not the agent's screen — as long
     // as its dispatch still speaks of the work it is on (the plugin types work into terminal members itself).
     const session = store.member(member.agentId);
@@ -1035,6 +1050,7 @@ async function reconcile(runId: string, advanceRun = true): Promise<void> {
       await store.mutate(runId, (current) => (memberOf(current, member.agentId)?.state === "attention" ? updateMember(current, member.agentId, { state: "working" }, now()) : current));
     }
   }
+  await owned.sweep(runId);
   if (advanceRun) await advance(runId);
 }
 
@@ -1054,7 +1070,10 @@ export async function onAgentStatus(payload: { terminalId?: string; state: strin
   if (lead && payload.sessionId && lead.agentSessionId !== payload.sessionId) await store.patchLead(terminalId, { agentSessionId: payload.sessionId });
   const run = store.memberRun(terminalId);
   const member = run ? memberOf(run, terminalId) : undefined;
-  if (run && member) {
+  if (run && member && owned.owns(run, terminalId)) {
+    await owned.status(run, terminalId, payload.state);
+    await advance(run.id).catch((error) => console.error(`[ensemble] after ${terminalId} in ${run.id}`, error));
+  } else if (run && member) {
     if (payload.state === "blocked" && member.state === "working") {
       await store.mutate(run.id, (current) => updateMember(current, terminalId, { state: "attention" }, now()));
       // The lead isn't waiting in a command: wake it, so it can tell the user who waits for them.
@@ -1415,6 +1434,8 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
     return specs;
   };
 
+  const orderFor = (ctx: LeadContext, run: Run, spec: MemberSpec, task: string, keep: boolean, retry: boolean): Order => ({ lead: ctx.lead.terminalId, run, spec, task, keep, retry, goal: ctx.team.goal, workspaceId: ctx.lead.workspaceId, path: ctx.lead.path, label: (title) => memberLine(title, spec) });
+
   const planText = (tasks: readonly NewTask[]): string[] =>
     tasks.map((task, index) => `${index + 1}. ${task.title} (${task.role ?? tr("anyone", "任何人", "任何人")})${task.after?.length ? ` · ${tr("after", "等待", "等待")} ${task.after.join(", ")}` : ""}${task.files?.length ? ` · ${tr("files", "文件", "檔案")}: ${task.files.join(", ")}` : ""}${task.detail ? `\n   ${task.detail}` : ""}`);
 
@@ -1465,6 +1486,7 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
         rosterText(ctx),
         "",
         run ? runSummary(run) : tr("No run yet.", "还没有运行。", "還沒有執行。"),
+        run ? owned.describe(run, lang) : "",
       ].join("\n"), { mode: ctx.effective, configured: ctx.team.mode, override: ctx.override, locked: ctx.locked, run: run ? { id: run.id, mode: run.mode, status: run.status, round: run.round, rounds: run.rounds } : null }));
     },
   });
@@ -1546,20 +1568,23 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
         role: z.string().min(1).describe(tr(`A fixed role, a role you formed, a new job name such as api or tester (with candidate), or "${HELPER}" (teams without candidates) when nothing fits. The member is named after it.`, `固定角色、你建的角色、新的岗位名（例如 api 或 tester，同时填 candidate），或在都不合适时用 "${HELPER}"（仅限没有候选成员的团队）。成员以它命名。`, `固定角色、你建的角色、新的職務名稱（例如 api 或 tester，同時填 candidate），或在都不合適時用 "${HELPER}"（僅限沒有候選成員的團隊）。成員以它命名。`)),
         candidate: z.string().optional().describe(tr("For a new job name: the candidate that does it (assign by its description); the role is formed on it for this session. Reuse the role name for later work on the same job.", "新岗位名时填：由哪个候选成员来做（按其描述分工）；会在它上面为本会话建好这个角色。之后同一岗位的工作继续用这个角色名。", "新職務名稱時填：由哪個候選成員來做（按其描述分工）；會在它上面為本工作階段建好這個角色。之後同一職務的工作繼續用這個角色名。")),
         task: z.string().min(1).describe(tr("A self-contained task: context, files, acceptance criteria and what to report back", "独立完整的任务：背景、文件、验收标准，以及要汇报什么", "獨立完整的任務：背景、檔案、驗收標準，以及要回報什麼")),
+        keepOpen: z.boolean().optional().describe(tr("Keep this member's chat open after it hands in (new members only)", "交卷后留着这个成员的对话（只对新起的成员有效）", "交卷後留著這個成員的對話（只對新啟動的成員有效）")),
       })).min(1).max(8),
+      retryUnconfirmed: z.boolean().optional().describe(tr("You looked: give a role its work again although its last task was never confirmed", "你看过了：上一单没确认，仍要给这个角色派活", "你看過了：上一單沒確認，仍要給這個角色派工")),
       title: z.string().optional().describe(tr("A short title for the user's request", "用户需求的简短标题", "使用者需求的簡短標題")),
       reason: z.string().optional().describe(tr("In auto mode: why delegation fits this request", "自动模式下：为什么这个需求适合委派", "自動模式下：為什麼這個需求適合委派")),
     }),
-    async execute({ tasks, title, reason }, { agent }) {
+    async execute({ tasks, title, reason, retryUnconfirmed }, { agent }) {
       const ctx = await leadContext(agent);
       if (!allowsMode(ctx.effective, "delegation")) return fail(refusal(ctx));
       const resolved = jobRoles(ctx, tasks);
       if (typeof resolved === "string") return fail(resolved);
       // Several tasks for one role go to that role as one task, so its member works through them in order.
-      const byRole = new Map<string, { spec: MemberSpec; tasks: string[] }>();
+      const byRole = new Map<string, { spec: MemberSpec; tasks: string[]; keep: boolean }>();
       tasks.forEach((entry, index) => {
         const spec = resolved.specs[index]!;
-        const group = byRole.get(key(spec.name)) ?? { spec, tasks: [] };
+        const group = byRole.get(key(spec.name)) ?? { spec, tasks: [], keep: false };
+        group.keep ||= entry.keepOpen === true;
         group.tasks.push(entry.task.trim());
         byRole.set(key(spec.name), group);
       });
@@ -1570,7 +1595,7 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
         run = undefined;
       }
       if (run) {
-        const busy = [...byRole.values()].filter((group) => run!.members.some((member) => key(member.role) === key(group.spec.name) && (member.state === "working" || member.state === "attention")));
+        const busy = [...byRole.values()].filter((group) => run!.members.some((member) => key(member.role) === key(group.spec.name) && (member.state === "working" || member.state === "attention") && !owned.waitsOnLead(run!, member.agentId)));
         if (busy.length) return fail(tr(`${busy.map((group) => group.spec.name).join(", ")} still work on run ${run.id}: end your turn until they report (the plugin tells you), or use ${L.send} to change their task.`, `${busy.map((group) => group.spec.name).join(", ")} 还在运行 ${run.id} 中工作：先结束你的回合等它们汇报（插件会通知你），或用 ${L.send} 修改它们的任务。`, `${busy.map((group) => group.spec.name).join(", ")} 還在執行 ${run.id} 中工作：先結束你的回合等它們回報（外掛會通知你），或用 ${L.send} 修改它們的任務。`));
       }
       if (resolved.formed.length) await store.setSessionRoles(agent.id, resolved.ctx.sessionRoles);
@@ -1587,10 +1612,23 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
       // The split is recorded before the packets go out, so the dashboard shows it first.
       run = await store.mutate(run.id, (current) => addBatch(current, { title: title?.trim() || excerpt(tasks[0]!.task, 60), reason: reason?.trim() ?? "", warnings: overlaps.map(([a, b]) => `${a} ↔ ${b}`), followUp: false }, now()));
       const lines: string[] = [];
-      for (const { spec, tasks: parts } of byRole.values()) {
+      // Roles for Orca to start, how many of those it did, and whether the plugin started any itself.
+      let forOrca = 0;
+      let byOrca = 0;
+      let byPlugin = 0;
+      for (const { spec, tasks: parts, keep } of byRole.values()) {
         const task = parts.length === 1 ? parts[0]! : parts.map((part, index) => `### ${tr("Part", "第", "第")} ${index + 1}${inLanguage(lang, "", " 部分", " 部分")}\n${part}`).join("\n\n");
         const header = headerFor(spec, lang);
         try {
+          if (await ownedRole(agent.id, spec)) {
+            forOrca += 1;
+            const done = await owned.delegate(orderFor(ctx, run, spec, task, keep, retryUnconfirmed === true));
+            lines.push(...done.lines);
+            run = store.get(run.id)!;
+            if (done.sent) byOrca += 1;
+            if (done.sent && done.agentId) run = await store.log(run.id, [contextEvent(done.agentId, spec, !!done.continued)]);
+            continue;
+          }
           const started = await dispatch(ctx, agent.id, spec, P.delegationTaskPrompt(run, header ? `${header}\n\n${task}` : task), lang);
           run = await store.mutate(run.id, (current) => current.status === "active" && !store.lead(current.leadAgentId)?.endedAt
             ? mirrorTask(upsertMember(current, { role: spec.name, agentId: started.agentId, title: started.title, task }, now()), spec.name, started.agentId, started.title, task)
@@ -1600,6 +1638,7 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
             break;
           }
           run = await store.log(run.id, [contextEvent(started.agentId, spec, started.continued)]);
+          byPlugin += 1;
           lines.push(`- ${memberLine(started.title, spec)}: ${started.continued ? tr("continued", "沿用已有成员", "沿用已有成員") : tr("started", "已启动", "已啟動")}`);
           if (started.note) lines.push(`  ${started.note}`);
           // Every delegated task is its own Orca dispatch, a reused member's too.
@@ -1609,13 +1648,15 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
           lines.push(`- ${spec.name}: ${tr("not started", "未启动", "未啟動")}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      return ok([
+      const answer = forOrca && !byOrca && !byPlugin ? fail : ok;
+      return answer([
         tr(`Delegation run ${run.id} "${run.title}", batch ${run.round}:`, `委派运行 ${run.id}「${run.title}」，第 ${run.round} 批：`, `委派執行 ${run.id}「${run.title}」，第 ${run.round} 批：`),
         ...lines,
         ...(warnings.length ? ["", tr("Warnings:", "注意：", "注意："), ...warnings.map((warning) => `- ${warning}`)] : []),
         "",
-        tr("End your turn now: the plugin messages you when the members have reported, and when one writes to you or needs the user.", "现在结束你的回合：成员汇报、有成员给你发消息或需要用户处理时，插件会给你发消息。", "現在結束你的回合：成員回報、有成員給你發訊息或需要使用者處理時，外掛會給你發訊息。"),
-      ].join("\n"), { runId: run.id, members: run.members.map(({ role, agentId, title: memberTitle, state }) => ({ role, agentId, title: memberTitle, state })) });
+        byOrca ? tr("End your turn now: Orca brings each member's report (worker_done) and questions into your chat; answer a question with `orca orchestration reply --id <msg>`.", "现在结束你的回合：成员的交卷（worker_done）和提问由 Orca 送进你的对话；提问用 `orca orchestration reply --id <号>` 回。", "現在結束你的回合：成員的交卷（worker_done）和提問由 Orca 送進你的對話；提問用 `orca orchestration reply --id <號>` 回覆。") : "",
+        byPlugin || !forOrca ? tr("End your turn now: the plugin messages you when the members have reported, and when one writes to you or needs the user.", "现在结束你的回合：成员汇报、有成员给你发消息或需要用户处理时，插件会给你发消息。", "現在結束你的回合：成員回報、有成員給你發訊息或需要使用者處理時，外掛會給你發訊息。") : "",
+      ].join("\n").trimEnd(), { runId: run.id, members: run.members.map(({ role, agentId, title: memberTitle, state }) => ({ role, agentId, title: memberTitle, state })) });
     },
   });
 
@@ -2026,6 +2067,14 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
       if (!run) return fail(tr(`There is no run yet. Use ${L.delegate} or ${L.kickoff}.`, `还没有运行。请用 ${L.delegate} 或 ${L.kickoff}。`, `還沒有執行。請用 ${L.delegate} 或 ${L.kickoff}。`));
       const member = agentId ? memberOf(run, agentId) : [...run.members].reverse().find((entry) => role !== undefined && key(entry.role) === key(role) && !entry.retired);
       if (!member) return fail(tr(`No member of run ${run.id} matches ${agentId ?? role ?? "(no role or agentId given)"}. Members: ${run.members.map((entry) => memberName(entry)).join(", ")}.`, `运行 ${run.id} 中没有成员匹配 ${agentId ?? role ?? "（未给出 role 或 agentId）"}。成员：${run.members.map((entry) => memberName(entry, true)).join(", ")}。`, `執行 ${run.id} 中沒有成員符合 ${agentId ?? role ?? "（未給出 role 或 agentId）"}。成員：${run.members.map((entry) => memberName(entry, true)).join(", ")}。`));
+      if (owned.owns(run, member.agentId)) {
+        const role = roleSpec(ctx, member.role);
+        if (!role) return fail(tr(`The team no longer has the role ${member.role}.`, `团队里已经没有 ${member.role} 这个角色。`, `團隊裡已經沒有 ${member.role} 這個角色。`));
+        // Its next task, when this one is settled: a follow-up batch of its own, recorded before it goes out.
+        const open = () => store.mutate(run.id, (current) => addBatch(startBatch({ ...current, status: "active" }, now()), { title: excerpt(message.split("\n").find((line) => line.trim()) ?? message, 60), reason: "", warnings: [], followUp: true }, now()));
+        const done = await owned.send({ ...orderFor(ctx, run, role, message, false, false), open }, member.agentId);
+        return leadMail(agent.id, (done.sent ? ok : fail)(done.lines.join("\n")));
+      }
       if (!(await isIdleAgent(member.agentId, ctx.lead.workspaceId))) return fail(tr(`${member.title} is still working: end your turn and send it once it has reported (the plugin tells you), so the message doesn't interrupt it. In team mode, a board post reaches it in its next command output.`, `${member.title} 还在工作：先结束你的回合，等它汇报后再发（插件会通知你），以免打断它。团队模式下，黑板帖子会在它下一次命令输出中送达。`, `${member.title} 還在工作：先結束你的回合，等它回報後再發（外掛會通知你），以免打斷它。團隊模式下，黑板貼文會在它下一次命令輸出中送達。`));
       const spec = roleSpec(ctx, member.role);
       const header = spec ? headerFor(spec, run.language) : "";
@@ -2082,6 +2131,7 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
       await store.mutate(run.id, (current) => ({ ...markCollected(current, now(), readSeq), notifiedRound: final ? Math.max(current.notifiedRound, current.round) : current.notifiedRound }));
       const endTurn = tr("End your turn now; the plugin messages you when the run needs you.", "现在结束你的回合；运行需要你时插件会给你发消息。", "現在結束你的回合；執行需要你時外掛會給你發訊息。");
       const stalled = promptsFor(lang).stalledLine(run);
+      const unsettled = final ? "" : owned.describe(run, lang, unfinishedRow);
       // No member at work, and a role with work could not be started: that, not "still working", is why nothing moves.
       const unstaffed = !final && run.mode === "team" && !workingMembers(run).length ? staffFailuresOf(run.id).filter((failure) => staffableRoles(ctx, run).some((role) => key(role) === key(failure.role))) : [];
       const head = final
@@ -2092,6 +2142,8 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
             : tr("Every member has finished.", "所有成员都已完成。", "所有成員都已完成。")
         : pendingPlans(run).length
           ? tr(`Plans wait for your approval: review them with ${L.tasks}, then end your turn.`, `有计划等你审批：用 ${L.tasks} 审批，然后结束你的回合。`, `有計畫等你審核：用 ${L.tasks} 審核，然後結束你的回合。`)
+          : unsettled && !workingMembers(run).some((member) => !owned.owns(run, member.agentId))
+            ? tr("Not finished: see the members Orca started below. Orca brings their hand-ins and questions into your chat. End your turn now.", "还没完：见下面 Orca 起的成员。他们的交卷和提问由 Orca 送进你的对话。现在结束你的回合。", "還沒完：見下面 Orca 啟動的成員。他們的交卷和提問由 Orca 送進你的對話。現在結束你的回合。")
           : run.members.some((member) => member.state === "attention")
             ? tr(`A member needs the user (a permission prompt or an error): tell the user which one. ${endTurn}`, `有成员需要用户处理（权限请求或出错）：告诉用户是哪一个。${endTurn}`, `有成員需要使用者處理（權限請求或發生錯誤）：告訴使用者是哪一個。${endTurn}`)
             : unstaffed.length
@@ -2101,7 +2153,7 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
                   `沒有成員在工作：外掛無法為 ${unstaffed.map((failure) => `${failure.role}（${failure.message}）`).join("；")} 啟動成員，每 30 秒會重試一次。請排除原因，或把任務交給別的角色（${L.tasks}）；需要使用者處理時告訴使用者。`,
                 )
               : tr(`Members are still working. ${endTurn}`, `成员还在工作。${endTurn}`, `成員還在工作。${endTurn}`);
-      return leadMail(agent.id, ok(`${head}\n\n${text}`, { runId: run.id, final, members: run.members.map(({ role, title, state }) => ({ role, title, state })) }));
+      return leadMail(agent.id, ok([head, unsettled, text].filter(Boolean).join("\n\n"), { runId: run.id, final, members: run.members.map(({ role, title, state }) => ({ role, title, state })) }));
     },
   });
 
@@ -2142,7 +2194,7 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
       await leadContext(agent);
       const run = store.leadRun(agent.id, true);
       if (!run) return ok(tr("No run is in progress.", "没有进行中的运行。", "沒有進行中的執行。"));
-      const working = workingMembers(run);
+      const working = workingMembers(run).filter((member) => !owned.waitsOnLead(run, member.agentId));
       if (working.length) return fail(tr(`${working.map((member) => member.title).join(", ")} still work: end your turn until they report (the plugin tells you).`, `${working.map((member) => member.title).join(", ")} 还在工作：先结束你的回合，等它们汇报（插件会通知你）。`, `${working.map((member) => member.title).join(", ")} 還在工作：先結束你的回合，等它們回報（外掛會通知你）。`));
       await store.mutate(run.id, (current) => {
         const noted = note?.trim() && (current.mode === "team" || current.mode === "swarm") ? addPost(current, { author: "lead", agentId: agent.id, kind: "note", text: note.trim(), to: [], files: [] }, now()).run : current;
@@ -2152,6 +2204,7 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
       let stopped = 0;
       if (archiveMembers) {
         for (const member of run.members) {
+          if (owned.owns(run, member.agentId)) continue;
           // Orca's orchestration stops the member's worker first, so its dispatch is fenced and nothing else reaches
           // the agent. It closes only a terminal Orca started itself; the plugin's close below covers the rest. A stop
           // that fails is the plugin's to log, never the lead's to hear about.
@@ -2168,7 +2221,10 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
       const open = run.tasks.filter((task) => task.state === "todo" || task.state === "doing");
       const ids = open.map((task) => task.id).join(", ");
       const stoppedNote = (inLanguage(lang, ` Stopped ${stopped} member worker${stopped === 1 ? "" : "s"} in Orca.`, `已停止 ${stopped} 个成员的 Orca 工作单元。`, `已停止 ${stopped} 個成員的 Orca 工作單元。`));
-      return ok(inLanguage(lang, `Closed run ${run.id} "${run.title}".${archiveMembers ? ` Closed ${archived} member terminal${archived === 1 ? "" : "s"}.${stopped ? stoppedNote : ""}` : ""}${open.length ? ` ${open.length} task${open.length === 1 ? " was" : "s were"} still open: ${ids}.` : ""}`, `已结束运行 ${run.id}「${run.title}」。${archiveMembers ? `已关闭 ${archived} 个成员的终端。${stopped ? stoppedNote : ""}` : ""}${open.length ? `还有 ${open.length} 个任务未完成：${ids}。` : ""}`, `已結束執行 ${run.id}「${run.title}」。${archiveMembers ? `已關閉 ${archived} 個成員的終端。${stopped ? stoppedNote : ""}` : ""}${open.length ? `還有 ${open.length} 個任務未完成：${ids}。` : ""}`));
+      // Nothing is asked of Orca about the members it started: they are only named.
+      const left = owned.describe(run, lang, (row) => unfinishedRow(row) || row.stage === "stopped" || row.stage === "lost");
+      const byOrca = archiveMembers !== undefined && run.owned?.length ? tr("closeMembers doesn't apply to members Orca started: each closes by itself after handing in (to change that: `orca orchestration worker-keep-open` or `worker-release --dispatch <id>`).", "closeMembers 对 Orca 起的成员不起作用：它们交卷后自己关（要改：`orca orchestration worker-keep-open` 或 `worker-release --dispatch <号>`）。", "closeMembers 對 Orca 啟動的成員不起作用：它們交卷後自己關（要改：`orca orchestration worker-keep-open` 或 `worker-release --dispatch <號>`）。") : "";
+      return ok([inLanguage(lang, `Closed run ${run.id} "${run.title}".${archiveMembers ? ` Closed ${archived} member terminal${archived === 1 ? "" : "s"}.${stopped ? stoppedNote : ""}` : ""}${open.length ? ` ${open.length} task${open.length === 1 ? " was" : "s were"} still open: ${ids}.` : ""}`, `已结束运行 ${run.id}「${run.title}」。${archiveMembers ? `已关闭 ${archived} 个成员的终端。${stopped ? stoppedNote : ""}` : ""}${open.length ? `还有 ${open.length} 个任务未完成：${ids}。` : ""}`, `已結束執行 ${run.id}「${run.title}」。${archiveMembers ? `已關閉 ${archived} 個成員的終端。${stopped ? stoppedNote : ""}` : ""}${open.length ? `還有 ${open.length} 個任務未完成：${ids}。` : ""}`), byOrca, left].filter(Boolean).join("\n"));
     },
   });
 
@@ -2508,8 +2564,11 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
     },
   });
 
+  const oneAtATime = new Set<string>([L.delegate, L.send, L.close]);
+  const inTurn = (tool: ToolDef): ToolDef => (oneAtATime.has(tool.name) ? { ...tool, execute: (input, context) => owned.locked(context.agent.id, () => Promise.resolve(tool.execute(input, context))) } : tool);
+
   return {
-    lead: [statusTool, roleTool, delegateTool, briefTool, kickoffTool, tasksTool, broadcastTool, sendTool, waitTool, boardTool, closeTool].map((tool) => as(tool, () => "lead")),
+    lead: [statusTool, roleTool, delegateTool, briefTool, kickoffTool, tasksTool, broadcastTool, sendTool, waitTool, boardTool, closeTool].map((tool) => inTurn(as(tool, () => "lead"))),
     member: [readTool, taskTool, postTool, claimTool, handoffTool, reportTool].map((tool) => as(tool, (agentId) => agentId)),
   };
 }
@@ -2578,6 +2637,9 @@ export async function handleShim(request: ShimRequest, caller: ShellCaller | nul
   if (lead?.endedAt) await store.patchLead(terminalId, { endedAt: null, endReason: undefined });
   const member = store.member(terminalId);
   const memberLead = member ? store.lead(member.leadTerminalId) : undefined;
+  // A member Orca started hands in through Orca: nothing it says here is recorded.
+  const theirs = !lead && !member ? owned.find(terminalId) : undefined;
+  if (theirs) return { isError: true, text: inLanguage(theirs.language, "Hand this task in with the worker_done command in Orca's preamble; agent-team records nothing for you.", "这一单请按 Orca 前言里的 worker_done 交。", "這一單請按 Orca 前言裡的 worker_done 交。") };
   const lang: PromptLanguage = lead?.language ?? memberLead?.language ?? "en";
   const tools = lead ? TOOLSETS[lang].lead : member ? TOOLSETS[lang].member : [];
   if (!tools.length) {
@@ -2602,8 +2664,14 @@ export async function handleShim(request: ShimRequest, caller: ShellCaller | nul
   const actor = lead ? "lead" : terminalId;
   try {
     // Run as the calling agent: what the tool launches or sends for it goes out from the agent's own shell.
-    const result = await asCaller(caller, () => asActor(actor, () => tool.execute(parsed.data, { agent: { id: terminalId, workspaceId: request.workspaceId }, signal: controller.signal })));
+    const result = await asCaller(caller, () => asActor(actor, async () => {
+      // What Orca hasn't confirmed is asked about on the lead's next command, as the lead.
+      if (lead) await owned.locked(terminalId, () => owned.resolve(terminalId)).catch((error) => console.error(`[ensemble] could not ask Orca about ${terminalId}'s members`, error));
+      return tool.execute(parsed.data, { agent: { id: terminalId, workspaceId: request.workspaceId }, signal: controller.signal });
+    }));
     let text = result.text ?? "";
+    // A member found running another model or effort than the team's is told of in the next reply (status lists it anyway).
+    if (lead && tool.name !== LEAD_TOOLS.status) text = [text, ...(await owned.news(terminalId))].join("\n");
     // The lead's standing instructions, once per session (agents without a system prompt get them only this way).
     if (lead && tool.name === LEAD_TOOLS.status && (!shown.has(terminalId) || (request.input as { instructions?: unknown })?.instructions === true)) {
       shown.add(terminalId);

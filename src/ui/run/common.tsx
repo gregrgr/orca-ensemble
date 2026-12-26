@@ -128,7 +128,8 @@ export function summaryOf(component: RunComponent, run: RunView, pending: Pendin
     case "summary": {
       const last = run.batches.at(-1);
       if (last?.summarized) return t("flow.summary.summarized", { round: last.round });
-      return last && run.members.length && run.members.every((member) => member.state === "done" || member.state === "failed") ? t("flow.summary.summaryWaiting") : t("flow.summary.summaryNone");
+      // A task still being done may have no member yet (a start Orca never confirmed).
+      return last && run.members.length && run.members.every((member) => member.state === "done" || member.state === "failed") && !run.tasks.some((task) => task.state === "doing") ? t("flow.summary.summaryWaiting") : t("flow.summary.summaryNone");
     }
   }
 }

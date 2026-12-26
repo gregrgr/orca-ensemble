@@ -173,6 +173,36 @@ export interface NewTask {
   files?: string[];
 }
 
+/** One dispatch of a member Orca started itself (see worker/owned.ts): Orca's ids, and the last thing Orca said. */
+export interface OwnedRow {
+  row: number;
+  /** sending: asked, no receipt yet; unconfirmed: the receipt was lost or incomplete; lost: Orca knows no such dispatch. */
+  stage: "sending" | "unconfirmed" | "open" | "done" | "failed" | "stopped" | "lost" | "abandoned";
+  role: string;
+  title: string;
+  task: string;
+  boardTask: string;
+  agent: string;
+  model?: string;
+  effort?: string;
+  request: string; // the `--retry-request` id of the start or message that made it
+  after?: string; // for a follow-up: the dispatch it was sent to
+  at: string;
+  runId?: string;
+  taskId?: string;
+  dispatchId?: string;
+  agentId?: string;
+  handle?: string; // what the member's shell calls itself
+  result?: string;
+  silent?: boolean; // Orca says its turn ended while the dispatch is still open
+  differs?: string; // the model and effort Orca says it runs, when not the team's
+  told?: boolean; // a reply has said so
+  note?: string;
+}
+
+/** A dispatch that may still be worked on: being sent, never confirmed, or open. */
+export const unfinishedRow = (row: OwnedRow) => row.stage === "sending" || row.stage === "unconfirmed" || row.stage === "open";
+
 export interface Run {
   version: 1;
   id: string;
@@ -216,6 +246,8 @@ export interface Run {
   batches: DelegationBatch[];
   /** Swarm runs: each handoff — the goal to the entry member, a task passed between members, results returned to the lead. */
   handoffs: Handoff[];
+  /** Delegation runs: the dispatches of members Orca started; members and tasks show what these say. */
+  owned?: OwnedRow[];
 }
 
 /** Wake-ups a member can get for posts addressed to it, per round. */
@@ -383,9 +415,9 @@ export function releaseClaims(run: Run, agentId: string, paths?: readonly string
 
 const busy = (member: RunMember) => member.state === "working" || member.state === "attention";
 
-/** No member is still working on the current round or batch. */
+/** No member is still working on the current round or batch, and no dispatch of one Orca started is unfinished. */
 export function roundComplete(run: Run): boolean {
-  return run.members.length > 0 && !run.members.some(busy);
+  return run.members.length > 0 && !run.members.some(busy) && !run.owned?.some(unfinishedRow);
 }
 
 /** Every member finished the run's last round or batch and no open task is waiting for an idle member; a follow-up may still reopen it. */

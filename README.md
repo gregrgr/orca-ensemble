@@ -2,6 +2,9 @@
 
 # Ensemble for Orca · Orca 智能体团队插件
 
+> A fork of [DueGin/orca-ensemble](https://github.com/DueGin/orca-ensemble) (MIT, by DueGin) · 本仓库是 [DueGin/orca-ensemble](https://github.com/DueGin/orca-ensemble) 的 fork  
+> Added here: delegation members close once they are done ([how](#members-close-when-they-are-done)) · 多了：委派成员做完自动关（[说明](#成员做完自动关)）
+
 **[English](#english)** · **[中文](#中文)**
 
 ![Run report of a team run: members, the live data-flow diagram from the lead and members to the brief, task board, plan approval, team board and file claims, and the latest flows](docs/images/run-report-team.png)
@@ -119,10 +122,10 @@ Orca plugins can't give agents new tools, so the plugin puts a command, `agent-t
 ### Install
 
 ```sh
-orca plugin install https://github.com/DueGin/orca-ensemble
+orca plugin install gregrgr/orca-ensemble@main
 ```
 
-or Orca → Settings → Plugins → install from the Git URL above. Review and enable it: it asks for workspace, agent, terminal, notification and storage access. `dist/` is committed, so a Git install needs no build.
+Keep the `@main`: without a ref Orca installs the newest version tag, and the version tags here are the upstream releases, without this fork's changes. `orca plugin update gregrgr.ensemble` then follows `main`. Orca knows this install as `gregrgr.ensemble`, a different plugin from `duegin.ensemble`: don't enable both at once. Review and enable it: it asks for workspace, agent, terminal, notification and storage access. `dist/` is committed, so a Git install needs no build.
 
 From a folder (development):
 
@@ -164,7 +167,39 @@ npm run watch                    # rebuild dist/ on change; Orca reloads a devel
 
 Layout: `src/worker/` (the plugin worker: hooks, the `agent-team` server, runs, the panel API), `src/cli/agent-team.ts` (the command), `src/shared/` (run model, task board, data flow, prompts in English and Chinese), `src/ui/` (panel, team editor and run report frames, React), `dev/` (static harnesses for the UI with a fake `window.orca`).
 
-Versions: each release is a git tag `vX.Y.Z`, the version in `orca-plugin.json` and `package.json`. To release, bump both, run `npm run build`, commit, then tag and push the tag.
+Versions: an upstream release is a git tag `vX.Y.Z`; this fork's version is `X.Y.Z-fork.N` (the upstream release it is built on, and the fork's own count) in `orca-plugin.json` and `package.json`. The fork is installed from `main`, so it pushes no tags: bump the version, run `npm run build`, commit and push `main`.
+
+### Members close when they are done
+
+Where `orca orchestration worker-start` takes `--keep-open`, `--full`, `--spec-file` and `--retry-request` (tested on Orca 1.4.322), Orca itself starts the **delegation** members that run as chats. The plugin does two things: it starts each on the team's model, and copies Orca's state into its panel. It never stops, releases or keeps a member; the lead does that with Orca's own commands.
+
+- **Closing**: a member hands in with Orca's `worker_done`, which reaches the lead's chat (its questions too: `orca orchestration reply --id <msg> --body '…'`), and Orca closes the chat about two minutes later. More work (`send` or `delegate`) continues the same chat on the same model and effort.
+- **Early, keep, stop**: `orca orchestration worker-release`, `worker-keep-open` or `worker-stop`, each with `--dispatch <id>`; the ids are in `agent-team status`. `keepOpen: true` in `delegate` starts a new member with `--keep-open`.
+- **Busy**: a working member is sent nothing; send again once it has handed in.
+- **Stopped without handing in** (or waiting for an answer): answer it with `orca orchestration reply`, nudge it with `send` (delivered at once or not at all), or `worker-stop` it and delegate again. Once Orca has settled such a task, more work continues its chat, and a report that turns up later is still taken.
+- **Not confirmed** (the answer to a start or message got lost): the lead's next command asks Orca again. If it stays so, look, then delegate with `retryUnconfirmed: true` (refused while that chat, or its dispatch, is still open).
+- **Around the plugin**: mail or work the lead sends a member straight through Orca isn't recorded, and `wait` doesn't count it. A chat that got such later work is sent no more from here: `delegate` starts a new member.
+- **Models**: passed as the team sets them and compared with what Orca says it runs; a difference shows in `status` and the next reply. A role with an effort but no model isn't started; a changed model gets a new member.
+- **Unchanged from upstream**: team and swarm runs, terminal members, roles with a named OpenCode agent, an Orca without those flags, members started before the switch. To not have automatic closing at all, use the upstream plugin.
+
+### Switching versions, and going back
+
+- Before switching: hand out no new work and wait until the members at work have reported (`agent-team status`). Records live in `~/.orca-ensemble/<folder>`, one folder per plugin id: back the old one up and copy it to the new plugin's folder. After switching, check that no report is missing.
+- Going back: finish the work in flight first, then back up both folders. Don't copy the new records over the old folder: the older version can't take hand-ins from members Orca started.
+
+### Taking in a new upstream release
+
+```sh
+git remote add upstream https://github.com/DueGin/orca-ensemble   # once
+git fetch upstream --tags
+git checkout main && git merge vX.Y.Z
+# Conflicts are usually orca-plugin.json and package.json (keep this repository, set X.Y.Z-fork.1) and dist/ (rebuilt below).
+npm ci --ignore-scripts
+npm run typecheck && npm test          # tests/owned.test.ts covers these members
+npm run build && orca plugin validate .
+git add -A && git commit && git push origin main
+orca plugin update gregrgr.ensemble
+```
 
 ---
 
@@ -276,10 +311,10 @@ Orca 插件不能给 agent 加工具，所以插件通过 `agent.launch.before` 
 ### 安装
 
 ```sh
-orca plugin install https://github.com/DueGin/orca-ensemble
+orca plugin install gregrgr/orca-ensemble@main
 ```
 
-或在 Orca → 设置 → 插件 里用上面的 Git 地址安装，查看并启用（它会请求工作区、agent、终端、通知和存储权限）。`dist/` 已提交到仓库，从 Git 安装无需构建。
+`@main` 不能省：不写版本时 Orca 装最新的版本标签，这里的版本标签是上游的发布版，没有本 fork 的改动。之后 `orca plugin update gregrgr.ensemble` 跟着 `main` 走。Orca 把它认作 `gregrgr.ensemble`，和 `duegin.ensemble` 是两个插件，不要同时启用。装好后查看并启用（它会请求工作区、agent、终端、通知和存储权限）。`dist/` 已提交到仓库，从 Git 安装无需构建。
 
 从本地目录安装（开发）：
 
@@ -300,7 +335,39 @@ npm run typecheck && npm test   # 单元测试，包括用模拟的 Orca 把两�
 npm run watch                    # 改动后重新构建 dist/；Orca 会重载开发中的插件
 ```
 
-版本：每个发布版本都有对应的 git tag `vX.Y.Z`，与 `orca-plugin.json` 和 `package.json` 里的版本号一致。发布时同时改这两处的版本号，运行 `npm run build`，提交后打 tag 并推送。
+版本：上游的发布版是 git tag `vX.Y.Z`；本 fork 在 `orca-plugin.json` 和 `package.json` 里写 `X.Y.Z-fork.N`（基于的上游版本，加本 fork 自己的序号）。fork 从 `main` 安装，不打标签：改版本号、`npm run build`、提交、推 `main`。
+
+### 成员做完自动关
+
+Orca 的 `orchestration worker-start` 支持 `--keep-open`、`--full`、`--spec-file`、`--retry-request` 时（实测 1.4.322），**委派模式**里以对话方式运行的成员改由 Orca 亲自启动。插件只做两件事：按团队定的模型起人，把 Orca 的状态抄进面板。插件从不停掉、释放或留住成员，这些由协调器直接用 Orca 的命令做。
+
+- **什么时候关**：成员用 Orca 的 `worker_done` 交卷，直接送进协调器的对话（提问也一样：`orca orchestration reply --id <号> --body '…'` 回），约两分钟后 Orca 关掉它的对话。再派活（`send` 或 `delegate`）接着原对话，模型和档位不变。
+- **提前关、留着、停掉**：`orca orchestration worker-release`、`worker-keep-open`、`worker-stop`，都加 `--dispatch <号>`，派单号看 `agent-team status`。`delegate` 的 `keepOpen: true` 只让新起的成员带上 `--keep-open`。
+- **在干**：不给在干的成员发话，等它交卷再发。
+- **停下没交卷**（或在等回话）：用 `orca orchestration reply` 回它，用 `send` 催（要么马上送到，要么不送），或 `worker-stop` 停掉再派。Orca 已经结掉这样的一单时，再派活接着原对话；迟到的交卷照样收。
+- **没确认**（启动或发送的回执丢了）：协调器下一条命令会再问 Orca 一次。还没确认的话，看过以后带 `retryUnconfirmed: true` 重派（那个对话或那一单还开着时拒绝）。
+- **绕开插件**：协调器直接用 Orca 给成员发信、派活，插件不记，也不算进 `wait`。接过这种后续活的对话，插件不再给它发，`delegate` 起新成员。
+- **模型**：按团队定的原样传，和 Orca 给的实际模型比对；不一致会写在 `status` 和下一条回话里。只写档位没写模型的角色不启动；改了模型的角色起一个新成员。
+- **和上游一样不变的**：团队和蜂群模式、终端成员、指定了 OpenCode agent 的角色、没有上面这些参数的 Orca，以及换版前起的老成员。不想要自动关，就换回上游插件。
+
+### 换版和退回
+
+- 换版前：先停派新活，等在途的成员交完卷（`agent-team status`）。记录在 `~/.orca-ensemble/<文件夹>`，一个插件号一个：旧的备份一份，再拷到新插件的文件夹。换完核对有没有缺交的。
+- 退回：先收完在途的活，两个文件夹各备份一份。不要把新记录拷回旧文件夹：旧版接不住 Orca 起的成员交卷。
+
+### 上游出新版怎么合进来
+
+```sh
+git remote add upstream https://github.com/DueGin/orca-ensemble   # 只做一次
+git fetch upstream --tags
+git checkout main && git merge vX.Y.Z
+# 冲突多在 orca-plugin.json、package.json（保留本仓库地址，版本写 X.Y.Z-fork.1）和 dist/（下面会重新构建）。
+npm ci --ignore-scripts
+npm run typecheck && npm test          # tests/owned.test.ts 测这些成员
+npm run build && orca plugin validate .
+git add -A && git commit && git push origin main
+orca plugin update gregrgr.ensemble
+```
 
 ## License
 

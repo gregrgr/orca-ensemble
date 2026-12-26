@@ -69,7 +69,7 @@ export function launchRefusal(message: string, code?: string): LaunchRefusal | n
 }
 
 /** Whether a launch failed before reaching Orca because the caller's shell may not connect to it. */
-function launchConnectionDenied(error: unknown): boolean {
+export function launchConnectionDenied(error: unknown): boolean {
   const failure = error as { code?: unknown; message?: unknown } | null | undefined;
   if (connectionDenied(failure)) return true;
   const message = typeof failure?.message === "string" ? failure.message : "";
