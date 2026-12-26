@@ -10433,6 +10433,7 @@ var MESSAGE_REFUSED = /* @__PURE__ */ new Set([...REFUSED, "consumer_fenced", "t
 var CANT_CONTINUE = /* @__PURE__ */ new Set(["worker_not_restartable", "worker_workspace_gone", "dispatch_not_found"]);
 var INLINE_LIMIT = 8e3;
 var TEXT_PREFIX = "ensemble-text-";
+var GONE = "Orca no longer knows this dispatch";
 var unsure = (stage) => stage === "sending" || stage === "unconfirmed";
 var stalled = (row) => row.stage === "open" && !!row.silent;
 var isObject2 = (value) => !!value && typeof value === "object" && !Array.isArray(value);
@@ -10549,6 +10550,8 @@ var Owned = class {
     const row = this.lastOf(run, agentId);
     return !!row && (unsure(row.stage) || stalled(row));
   }
+  /** `delegate` has to say what to do about a dispatch Orca lost, not just that the member is working. */
+  orphaned = (run, agentId) => this.lastOf(run, agentId)?.note === GONE;
   /** A run with this row's member and board task copied from it. */
   project(run, row) {
     const lang = run.language;
@@ -10628,9 +10631,13 @@ var Owned = class {
     const row = this.row(runId, no);
     if (!row || !(row.stage === "open" || row.stage === "unconfirmed" || row.stage === "stopped") || !row.dispatchId || !row.taskId || !row.runId) return row;
     const shown2 = await this.show(row.dispatchId);
-    if (shown2 === "gone" && row.stage !== "stopped") await this.write(runId, no, row.stage, { stage: "lost" });
+    if (shown2 === "gone" && row.stage !== "stopped") {
+      const atWork = /^(working|blocked|waiting)$/.test((row.agentId ? await this.stateOf(row.agentId) : null) ?? "working");
+      if (!atWork) await this.write(runId, no, row.stage, { stage: "lost", note: void 0 });
+      else if (row.note !== GONE) await this.write(runId, no, row.stage, { note: GONE });
+    }
     if (!shown2 || shown2 === "gone") return this.row(runId, no);
-    const patch = {};
+    const patch = row.note === GONE ? { note: void 0 } : {};
     const ran = !row.differs && [shown2.settings?.configured, shown2.settings?.runtime].find((said) => said && differs(said, row.model, row.effort));
     if (ran) patch.differs = `${ran.model ?? "?"} · ${ran.effort ?? "?"}`;
     if (SETTLED.test(shown2.state)) {
@@ -10655,12 +10662,15 @@ var Owned = class {
   async resolve(lead) {
     const open2 = this.rows(lead).filter(({ run, row }) => unfinishedRow(row) || row.stage === "stopped" && run.status === "active");
     for (const runId of new Set(open2.map(({ run }) => run.id))) await this.sweep(runId);
-    for (const { run, row } of this.rows(lead).filter((entry) => entry.row.stage === "unconfirmed")) {
-      const known = await asLead(this.adapter, lead, ["orchestration", "request-show", "--request", row.request, "--full"], 3e4).catch(() => null);
-      if (known?.state !== "completed" || !known.receipt) continue;
-      await this.answered(run.id, row.row, known.receipt);
-      await this.refresh(run.id, row.row);
-    }
+    for (const { run, row } of this.rows(lead).filter((entry) => entry.row.stage === "unconfirmed")) await this.recall(lead, run.id, row);
+  }
+  /** What Orca says of the request that made a row; a completed one's receipt is taken into the row. */
+  async recall(lead, runId, row) {
+    const known = await asLead(this.adapter, lead, ["orchestration", "request-show", "--request", row.request, "--full"], 3e4).catch(() => null);
+    if (known?.state !== "completed" || !known.receipt) return known?.state === "completed" ? void 0 : known?.state;
+    await this.answered(runId, row.row, known.receipt);
+    await this.refresh(runId, row.row);
+    return known.state;
   }
   /** A member's status changed: attention is shown, and a finished turn is a reason to ask Orca. Nothing more. */
   async status(run, agentId, state) {
@@ -10781,7 +10791,10 @@ ${task}`,
     const row = await this.add(run.id, { role: before.role, title: before.title, task: order.task, agent: spec.agent, model: spec.model, effort: spec.effort, agentId: before.agentId, handle: before.handle, after: before.dispatchId });
     if (!row) return this.ended(order);
     const refused = await this.record(run.id, row, () => this.tell(lead, before.dispatchId, order.task, this.brief({ ...order, keep: false }, true), row.request));
-    if (refused) return not(refused.refused, CANT_CONTINUE.has(refused.code) ? refused.refused : void 0);
+    if (refused) {
+      const dead = CANT_CONTINUE.has(refused.code) ? refused.refused : void 0;
+      return not(dead ?? `${refused.refused}${inLanguage(lang, " (if it keeps happening, delegate under another role name)", "（一直这样就换个角色名派）", "（一直這樣就換個角色名派）")}`, dead);
+    }
     const chat = this.row(run.id, row.row).agentId === before.agentId ? inLanguage(lang, "continued in its chat", "接着原对话", "接著原對話") : inLanguage(lang, "Orca started a new chat for it", "Orca 给它换了新对话", "Orca 給它換了新對話");
     const sent = this.outcome(order, row.row, chat);
     const keepIt = `orca orchestration worker-keep-open --dispatch ${this.row(run.id, row.row).dispatchId ?? "<id>"}`;
@@ -10795,19 +10808,24 @@ ${task}`,
     const no = (why) => ({ lines: [`- ${spec.name}: ${inLanguage(lang, "not started", "未启动", "未啟動")}: ${why}`], sent: false });
     if (spec.effort && !spec.model) return no(inLanguage(lang, "the team gives an effort but no model; nothing is started on a model the team didn't name", "团队只写了档位没写模型，不派", "團隊只寫了檔位沒寫模型，不派"));
     const found = this.latest(order.lead, { role: spec.name });
-    const last = found && await this.refresh(found.run.id, found.row.row);
+    let last = found && await this.refresh(found.run.id, found.row.row);
     if (!last) return this.start(order);
-    const stop = last.dispatchId && `orca orchestration worker-stop --dispatch ${last.dispatchId}`;
+    if (unsure(last.stage) && order.retry) {
+      const said = await this.recall(order.lead, found.run.id, last);
+      if (said !== "completed" && said !== "absent") return no(inLanguage(lang, "Orca may still be working on the last request, so giving the work again now could start two members. Delegate again in a while; if it stays so (Orca restarted in between), make sure in Orca that no chat of it exists, then delegate under another role name.", "Orca 可能还在处理上一次的请求，现在重派会起两个人。过一会儿再派；一直这样（Orca 中途重启过）的话，先在 Orca 里看清楚没有它的对话，再换个角色名派。", "Orca 可能還在處理上一次的請求，現在重派會起兩個人。過一會兒再派；一直這樣（Orca 中途重啟過）的話，先在 Orca 裡看清楚沒有它的對話，再換個角色名派。"));
+      last = this.row(found.run.id, last.row);
+    }
+    const stop = last.note !== GONE && last.dispatchId && `orca orchestration worker-stop --dispatch ${last.dispatchId}`;
     if (unsure(last.stage)) {
       if (!order.retry) return no(inLanguage(lang, `its last task was never confirmed (${last.note ?? "no receipt"}). Look for its chat in Orca, then delegate again with retryUnconfirmed: true.`, `上一单一直没确认（${last.note ?? "没有回执"}）。先在 Orca 里看有没有它的对话，再带 retryUnconfirmed: true 重派。`, `上一單一直未確認（${last.note ?? "沒有回執"}）。先在 Orca 裡看有沒有它的對話，再帶 retryUnconfirmed: true 重派。`));
-      const over = last.agentId ? await this.stateOf(last.agentId) === "closed" : !last.dispatchId || await this.show(last.dispatchId).then((shown2) => shown2 === "gone" || SETTLED.test(shown2?.state ?? ""));
+      const over = (!last.agentId || await this.stateOf(last.agentId) === "closed") && (!last.dispatchId || await this.show(last.dispatchId).then((shown2) => shown2 === "gone" || SETTLED.test(shown2?.state ?? "")));
       if (!over) return no(inLanguage(lang, `that task is still open (or Orca can't say): ${stop ? `stop it with \`${stop}\`` : "close it in Orca's window"}, then delegate again with retryUnconfirmed: true.`, `那一单还开着（或查不到）：${stop ? `先用 \`${stop}\` 停掉它` : "请先在 Orca 窗口里关掉"}，再带 retryUnconfirmed: true 重派。`, `那一單還開著（或查不到）：${stop ? `先用 \`${stop}\` 停掉它` : "請先在 Orca 視窗裡關掉"}，再帶 retryUnconfirmed: true 重派。`));
       await this.write(found.run.id, last.row, ["sending", "unconfirmed"], { stage: "abandoned" });
       return this.start(order);
     }
+    if (last.stage === "open" && last.note === GONE) return no(inLanguage(lang, "Orca no longer knows its task, but its chat may still be working: close it in Orca's window, then delegate again.", "Orca 查不到它这一单，但它的对话可能还在干：请在 Orca 窗口里关掉再派。", "Orca 查不到它這一單，但它的對話可能還在做：請在 Orca 視窗裡關掉再派。"));
     if (stalled(last)) return no(inLanguage(lang, `it ended its turn without handing in (or waits for your answer). Answer it with \`orca orchestration reply --id <msg>\`, or nudge it with ${LEAD_TOOLS.send}. To give up on it: \`${stop}\`, then delegate again.`, `它停下了没交（或在等你回话）。用 \`orca orchestration reply --id <号>\` 回它，或用 ${LEAD_TOOLS.send} 催；不要了就 \`${stop}\`，再派。`, `它停下了沒交（或在等你回覆）。用 \`orca orchestration reply --id <號>\` 回它，或用 ${LEAD_TOOLS.send} 催；不要了就 \`${stop}\`，再派。`));
     if (last.stage === "open") return no(inLanguage(lang, "it is still on its last task", "上一单还在干", "上一單還在做"));
-    if (last.stage === "lost" && last.agentId && /^(working|blocked|waiting)$/.test(await this.stateOf(last.agentId) ?? "working")) return no(inLanguage(lang, "Orca no longer knows its task, but its chat may still be working: close it in Orca's window, then delegate again.", "Orca 查不到它这一单，但它的对话可能还在干：请在 Orca 窗口里关掉再派。", "Orca 查不到它這一單，但它的對話可能還在做：請在 Orca 視窗裡關掉再派。"));
     if (/^(done|failed|stopped)$/.test(last.stage) && sameRuntime(last, spec)) {
       const again = await this.followUp(order, last);
       if (!again.dead) return again;
@@ -10828,6 +10846,7 @@ ${task}`,
     if (unsure(last.stage)) return no(inLanguage(lang, `${last.title}'s last task was never confirmed: look at its chat, then delegate the role with retryUnconfirmed: true.`, `${last.title} 上一单没确认：先看它的对话，再带 retryUnconfirmed: true 重派这个角色。`, `${last.title} 上一單未確認：先看它的對話，再帶 retryUnconfirmed: true 重派這個角色。`));
     if (last.stage === "lost" || last.stage === "abandoned") return no(inLanguage(lang, `Orca can't continue ${last.title}: delegate the role again.`, `${last.title} 这一单接不上了：请用 delegate 重派这个角色。`, `${last.title} 這一單接不上了：請用 delegate 重派這個角色。`));
     if (last.stage === "open") {
+      if (last.note === GONE) return no(inLanguage(lang, `Orca no longer knows ${last.title}'s task, but its chat may still be working: close it in Orca's window, then delegate the role again.`, `Orca 查不到 ${last.title} 这一单，但它的对话可能还在干：请在 Orca 窗口里关掉，再用 delegate 重派这个角色。`, `Orca 查不到 ${last.title} 這一單，但它的對話可能還在做：請在 Orca 視窗裡關掉，再用 delegate 重派這個角色。`));
       if (!last.silent) return no(inLanguage(lang, `${last.title} is still working: end your turn and send it once it has handed in.`, `${last.title} 还在干活：先结束你的回合，等它交卷后再发。`, `${last.title} 還在工作：先結束你的回合，等它交卷後再傳。`));
       const answer = await this.tell(lead, last.dispatchId, task, task, randomUUID(), ["--delivery", "immediate"]);
       if ("receipt" in answer && readReceipt(answer.receipt).mail) return { lines: [inLanguage(lang, `Nudged ${last.title}.`, `已催 ${last.title}。`, `已催 ${last.title}。`)], sent: true, agentId };
@@ -12472,7 +12491,7 @@ function buildTools(lang) {
         run = void 0;
       }
       if (run) {
-        const busy2 = [...byRole.values()].filter((group) => run.members.some((member) => key(member.role) === key(group.spec.name) && (member.state === "working" || member.state === "attention") && !owned.waitsOnLead(run, member.agentId)));
+        const busy2 = [...byRole.values()].filter((group) => run.members.some((member) => key(member.role) === key(group.spec.name) && (member.state === "working" || member.state === "attention") && !owned.waitsOnLead(run, member.agentId) && !owned.orphaned(run, member.agentId)));
         if (busy2.length) return fail(tr(`${busy2.map((group) => group.spec.name).join(", ")} still work on run ${run.id}: end your turn until they report (the plugin tells you), or use ${L.send} to change their task.`, `${busy2.map((group) => group.spec.name).join(", ")} 还在运行 ${run.id} 中工作：先结束你的回合等它们汇报（插件会通知你），或用 ${L.send} 修改它们的任务。`, `${busy2.map((group) => group.spec.name).join(", ")} 還在執行 ${run.id} 中工作：先結束你的回合等它們回報（外掛會通知你），或用 ${L.send} 修改它們的任務。`));
       }
       if (resolved.formed.length) await store.setSessionRoles(agent.id, resolved.ctx.sessionRoles);

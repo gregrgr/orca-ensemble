@@ -1595,7 +1595,7 @@ function buildTools(lang: PromptLanguage): { lead: ToolDef[]; member: ToolDef[] 
         run = undefined;
       }
       if (run) {
-        const busy = [...byRole.values()].filter((group) => run!.members.some((member) => key(member.role) === key(group.spec.name) && (member.state === "working" || member.state === "attention") && !owned.waitsOnLead(run!, member.agentId)));
+        const busy = [...byRole.values()].filter((group) => run!.members.some((member) => key(member.role) === key(group.spec.name) && (member.state === "working" || member.state === "attention") && !owned.waitsOnLead(run!, member.agentId) && !owned.orphaned(run!, member.agentId)));
         if (busy.length) return fail(tr(`${busy.map((group) => group.spec.name).join(", ")} still work on run ${run.id}: end your turn until they report (the plugin tells you), or use ${L.send} to change their task.`, `${busy.map((group) => group.spec.name).join(", ")} 还在运行 ${run.id} 中工作：先结束你的回合等它们汇报（插件会通知你），或用 ${L.send} 修改它们的任务。`, `${busy.map((group) => group.spec.name).join(", ")} 還在執行 ${run.id} 中工作：先結束你的回合等它們回報（外掛會通知你），或用 ${L.send} 修改它們的任務。`));
       }
       if (resolved.formed.length) await store.setSessionRoles(agent.id, resolved.ctx.sessionRoles);

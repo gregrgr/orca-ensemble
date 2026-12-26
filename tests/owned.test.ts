@@ -2,7 +2,8 @@
 // 1.4.322 does: a dispatch is "ready" while its worker works, a worker_done settles it, a message to a settled dispatch
 // continues the same chat (reopened when closed) under a new dispatch, and `--delivery immediate` refuses a busy or
 // settled worker. The plugin never stops, releases or keeps a member: `stop` here is the coordinator using Orca's own
-// command. Tests named "review N" are the eleven blocking findings of the second review, "third review N" the third's.
+// command. Tests named "review N" are the eleven blocking findings of the second review, "third review N" the third's,
+// "fourth review N" the four changes the fourth asked for.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -425,17 +426,6 @@ describe("members Orca starts", () => {
     expect([starts().length, followUps().length, endings()]).toEqual([2, 0, []]);
   });
 
-  it("starts anew for a role Orca no longer knows, unless its chat may still be working", async () => {
-    await delegate("writer");
-    fake.dispatches.delete("ctx_1");
-    await sweep();
-    expect(rows()[0]!.stage).toBe("lost");
-    expect((await delegate("writer", "Again")).text).toContain("may still be working");
-    fake.sessions.get("s1")!.state = "done";
-    expect((await delegate("writer", "Again")).text).toContain("started");
-    expect(starts()).toHaveLength(2);
-  });
-
   it("says a follow-up isn't kept, and gives Orca's command for it", async () => {
     await handedIn("writer", "one", { keepOpen: true });
     expect(starts()[0]).toContain("--keep-open");
@@ -786,6 +776,149 @@ describe("the third review's blocking findings", () => {
     await endLead(LEAD, "user");
     expect([run().status, followUps().length]).toEqual(["closed", 3]);
     expect(endings()).toEqual([]);
+  });
+});
+
+describe("the fourth review's findings", () => {
+  /** A first start Orca has taken and not acted on yet, then the plugin reloads or the connection drops. */
+  const cutStart = async (how: "reload" | "disconnect") => {
+    let land!: () => void;
+    let reached!: () => void;
+    const arrived = new Promise<void>((resolve) => { reached = resolve; });
+    fake.onStart = (args) => {
+      land = () => { receipts.set(flag(args, "--retry-request")!, fake.start(args)); };
+      fake.onStart = null;
+      reached();
+      if (how === "disconnect") throw lost();
+      return new Promise(() => {}); // the old plugin never hears back
+    };
+    const first = delegate("writer");
+    await arrived;
+    if (how === "reload") await boot();
+    else await first;
+    return () => land();
+  };
+  const again = () => delegate("writer", "Again", { retryUnconfirmed: true });
+
+  for (const how of ["reload", "disconnect"] as const) {
+    for (const cannot of ["pending", "a query error"]) {
+      it(`fourth review 1 (${how}, ${cannot}): starts nobody, and the row takes the request once it lands`, async () => {
+        const land = await cutStart(how);
+        if (cannot === "pending") fake.requests = () => ({ state: "pending" });
+        else fake.down.add("orchestration request-show");
+        const reply = await again();
+        for (const part of ["may still be working on the last request", "could start two members", "Delegate again in a while", "under another role name"]) expect(reply.text).toContain(part);
+        expect([starts().length, rows().map((row) => row.stage)]).toEqual([1, ["unconfirmed"]]);
+        fake.down.clear();
+        answerLater();
+        land();
+        await lead("status");
+        expect(rows()).toMatchObject([{ stage: "open", dispatchId: "ctx_1" }]);
+        fake.handIn(1, "First");
+        await sweep();
+        expect([rows()[0]!.result, starts().length]).toEqual(["First", 1]);
+      });
+    }
+
+    it(`fourth review 1 (${how}, completed): a request answered by the second look is taken, not given again`, async () => {
+      const land = await cutStart(how);
+      let asked = 0;
+      fake.requests = (id) => (++asked === 1 || !receipts.has(id) ? { state: "pending" } : { state: "completed", receipt: receipts.get(id) });
+      land();
+      expect((await again()).text).toContain("still on its last task");
+      expect([asked, starts().length, fake.dispatches.size]).toEqual([2, 1, 1]);
+      expect(rows()).toMatchObject([{ stage: "open", dispatchId: "ctx_1" }]);
+      fake.handIn(1, "First");
+      await sweep();
+      expect(rows()[0]!.result).toBe("First");
+    });
+
+    it(`fourth review 1 (${how}, absent): Orca holds nothing for it, so the work is given again`, async () => {
+      await cutStart(how);
+      expect((await again()).text).toContain("started");
+      expect([starts().length, rows().map((row) => row.stage)]).toEqual([2, ["abandoned", "open"]]);
+    });
+  }
+
+  it("fourth review 2: a dispatch Orca loses while its chat works is not over, and delegate and send say what to do", async () => {
+    await delegate("writer");
+    fake.dispatches.delete("ctx_1");
+    await sweep();
+    expect(rows()[0]).toMatchObject({ stage: "open", note: "Orca no longer knows this dispatch" });
+    expect(runFinished(run())).toBe(false);
+    expect((await lead("wait")).text).not.toContain("Every member has finished");
+    for (const reply of [await delegate("writer", "Again"), await lead("send", { role: "writer", message: "Again" })]) expect(reply.text).toContain("close it in Orca's window");
+    expect([starts().length, followUps().length]).toEqual([1, 0]);
+  });
+
+  for (const [how, leave] of [["at rest", () => { fake.sessions.get("s1")!.state = "done"; }], ["closed", () => { fake.sessions.get("s1")!.closed = true; }]] as const) {
+    it(`fourth review 2: with its chat ${how}, a lost dispatch ends the row and the role starts anew`, async () => {
+      await delegate("writer");
+      fake.dispatches.delete("ctx_1");
+      leave();
+      await sweep();
+      expect(rows()[0]!.stage).toBe("lost");
+      expect((await delegate("writer", "Again")).text).toContain("started");
+      expect(starts()).toHaveLength(2);
+    });
+  }
+
+  it("fourth review 2: a chat Orca can't say anything of counts as working", async () => {
+    await delegate("writer");
+    fake.dispatches.delete("ctx_1");
+    fake.down.add("agent list");
+    await sweep();
+    expect(rows()[0]).toMatchObject({ stage: "open", note: "Orca no longer knows this dispatch" });
+  });
+
+  it("fourth review 2: with no chat id there is no telling it stopped, so the row stays", async () => {
+    fake.onStart = partial("effects");
+    await delegate("writer");
+    fake.onStart = null;
+    fake.dispatches.delete("ctx_1");
+    await sweep();
+    expect(rows()[0]).toMatchObject({ stage: "unconfirmed", note: "Orca no longer knows this dispatch" });
+  });
+
+  it("fourth review 2: one lost look is forgotten once Orca finds the dispatch again", async () => {
+    await delegate("writer");
+    const dispatch = fake.dispatches.get("ctx_1")!;
+    fake.dispatches.delete("ctx_1");
+    await sweep();
+    fake.dispatches.set("ctx_1", dispatch);
+    await sweep();
+    expect([rows()[0]!.stage, rows()[0]!.note]).toEqual(["open", undefined]);
+    fake.handIn(1, "Done");
+    await sweep();
+    expect(rows()[0]!.result).toBe("Done");
+  });
+
+  it("fourth review 3: a chat Orca moved the work to, without naming it, still holds the role", async () => {
+    await handedIn();
+    fake.autoRelease();
+    fake.onFollowUp = () => {
+      const moved = fake.start(["--agent", "claude", "--spec", "two"]) as { effects: { sessionId?: string }[] };
+      delete moved.effects[0]!.sessionId;
+      return { ...moved, delivery: "started_fresh" };
+    };
+    expect((await delegate("writer", "two")).text).toContain("NOT CONFIRMED");
+    expect((await delegate("writer", "two", { retryUnconfirmed: true })).text).toContain("stop it with `orca orchestration worker-stop --dispatch ctx_2`");
+    expect([starts().length, fake.dispatches.size]).toEqual([1, 2]);
+    fake.onFollowUp = null;
+    fake.stop(2);
+    await delegate("writer", "two", { retryUnconfirmed: true });
+    fake.handIn(3, "Two");
+    await sweep();
+    expect([rows().at(-1)!.result, fake.dispatches.size]).toEqual(["Two", 3]);
+  });
+
+  it("fourth review 4: a follow-up Orca keeps refusing says to use another role name", async () => {
+    await handedIn();
+    fake.onFollowUp = () => {
+      throw refused("cannot verify this worker", "worker_unverifiable");
+    };
+    expect((await delegate("writer", "two")).text).toContain("delegate under another role name");
+    expect([starts().length, rows().length]).toEqual([1, 1]);
   });
 });
 
