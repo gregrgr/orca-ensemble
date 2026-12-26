@@ -10626,25 +10626,26 @@ var Owned = class {
       return null;
     }
   }
-  /** Reads one row's own dispatch and task and copies what Orca says. One that stopped with no report is read again. */
+  /** Reads one row's own dispatch and task and copies what Orca says. One that stopped with no report, or that Orca lost, is read again. */
   async refresh(runId, no) {
     const row = this.row(runId, no);
-    if (!row || !(row.stage === "open" || row.stage === "unconfirmed" || row.stage === "stopped") || !row.dispatchId || !row.taskId || !row.runId) return row;
+    if (!row || !(row.stage === "open" || row.stage === "unconfirmed" || row.stage === "stopped" || row.stage === "lost") || !row.dispatchId || !row.taskId || !row.runId) return row;
     const shown2 = await this.show(row.dispatchId);
     if (shown2 === "gone" && row.stage !== "stopped") {
       const atWork = /^(working|blocked|waiting)$/.test((row.agentId ? await this.stateOf(row.agentId) : null) ?? "working");
-      if (!atWork) await this.write(runId, no, row.stage, { stage: "lost", note: void 0 });
-      else if (row.note !== GONE) await this.write(runId, no, row.stage, { note: GONE });
+      if (!atWork && row.stage !== "lost") await this.write(runId, no, row.stage, { stage: "lost", note: void 0 });
+      else if (atWork && row.stage === "lost") await this.write(runId, no, row.stage, { stage: "open", note: GONE, silent: void 0 });
+      else if (atWork && row.note !== GONE) await this.write(runId, no, row.stage, { note: GONE });
     }
     if (!shown2 || shown2 === "gone") return this.row(runId, no);
-    const patch = row.note === GONE ? { note: void 0 } : {};
+    const patch = row.stage === "lost" ? { stage: "open", note: void 0 } : row.note === GONE ? { note: void 0 } : {};
     const ran = !row.differs && [shown2.settings?.configured, shown2.settings?.runtime].find((said) => said && differs(said, row.model, row.effort));
     if (ran) patch.differs = `${ran.model ?? "?"} · ${ran.effort ?? "?"}`;
     if (SETTLED.test(shown2.state)) {
       const report = await this.report(row.runId, row.taskId);
       if (report) Object.assign(patch, { stage: report.failed ? "failed" : "done", result: report.body, note: void 0 });
       else if (report === false && row.stage !== "stopped") Object.assign(patch, { stage: "stopped", note: `Orca: ${shown2.state}` });
-    } else if (row.stage === "open") {
+    } else if (row.stage === "open" || row.stage === "lost") {
       const silent = shown2.activity === "idle" && !waits(shown2);
       if (!!row.silent !== silent) patch.silent = silent;
     }
@@ -10660,7 +10661,7 @@ var Owned = class {
   }
   /** On the lead's next command: reads its unfinished rows, and asks Orca, as the lead, about lost answers. */
   async resolve(lead) {
-    const open2 = this.rows(lead).filter(({ run, row }) => unfinishedRow(row) || row.stage === "stopped" && run.status === "active");
+    const open2 = this.rows(lead).filter(({ run, row }) => unfinishedRow(row) || (row.stage === "stopped" || row.stage === "lost") && run.status === "active");
     for (const runId of new Set(open2.map(({ run }) => run.id))) await this.sweep(runId);
     for (const { run, row } of this.rows(lead).filter((entry) => entry.row.stage === "unconfirmed")) await this.recall(lead, run.id, row);
   }
@@ -10672,12 +10673,12 @@ var Owned = class {
     await this.refresh(runId, row.row);
     return known.state;
   }
-  /** A member's status changed: attention is shown, and a finished turn is a reason to ask Orca. Nothing more. */
+  /** A member's status changed: attention is shown, and a finished turn, or any word from a lost one, is a reason to ask Orca. Nothing more. */
   async status(run, agentId, state) {
-    const row = this.lastOf(run, agentId);
+    let row = this.lastOf(run, agentId);
     if (!row) return;
-    if (state === "done") await this.refresh(run.id, row.row);
-    else if (row.stage === "open" && (state === "blocked" || state === "working")) await this.store.mutate(run.id, (current) => updateMember(current, agentId, { state: state === "blocked" ? "attention" : "working" }, now()));
+    if (state === "done" || row.stage === "lost") row = await this.refresh(run.id, row.row);
+    if (row?.stage === "open" && (state === "blocked" || state === "working")) await this.store.mutate(run.id, (current) => updateMember(current, agentId, { state: state === "blocked" ? "attention" : "working" }, now()));
   }
   // ----- Sending work
   async ask(lead, args, refusals, from) {

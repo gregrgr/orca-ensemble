@@ -3,7 +3,7 @@
 // continues the same chat (reopened when closed) under a new dispatch, and `--delivery immediate` refuses a busy or
 // settled worker. The plugin never stops, releases or keeps a member: `stop` here is the coordinator using Orca's own
 // command. Tests named "review N" are the eleven blocking findings of the second review, "third review N" the third's,
-// "fourth review N" the four changes the fourth asked for.
+// "fourth review N" the four changes the fourth asked for, "fifth review" the one the fifth asked for.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -919,6 +919,98 @@ describe("the fourth review's findings", () => {
     };
     expect((await delegate("writer", "two")).text).toContain("delegate under another role name");
     expect([starts().length, rows().length]).toEqual([1, 1]);
+  });
+});
+
+describe("the fifth review's finding: lost is not the end", () => {
+  const gone = "Orca no longer knows this dispatch";
+  /** Orca says once that it knows no such dispatch, while the member's chat is at rest: it asked and ended its turn. */
+  const missed = async (n: number) => {
+    const agentId = member("writer").agentId;
+    const dispatch = fake.dispatches.get(`ctx_${n}`)!;
+    fake.ends(n);
+    fake.dispatches.delete(`ctx_${n}`);
+    await rested(agentId);
+    fake.dispatches.set(`ctx_${n}`, dispatch);
+    expect(rows().at(-1)!.stage).toBe("lost");
+    return agentId;
+  };
+
+  for (const turn of ["first task", "rework"] as const) {
+    for (const heard of ["its own status", "the lead's next command"] as const) {
+      it(`fifth review (${turn}, seen again on ${heard}): one false miss while a member waits for its answer loses nothing`, async () => {
+        if (turn === "rework") {
+          await handedIn();
+          fake.autoRelease();
+        }
+        await delegate("writer", "two");
+        const n = fake.dispatches.size;
+        const agentId = await missed(n);
+        // Answered, it goes on.
+        if (heard === "its own status") {
+          await rested(agentId, "working");
+          expect([rows().at(-1)!.stage, member("writer").state]).toEqual(["open", "working"]);
+        } else fake.sessions.get("s1")!.state = "working";
+        expect((await lead("wait")).text).not.toContain("Every member has finished");
+        expect([rows().at(-1)!.stage, rows().at(-1)!.note, runFinished(run())]).toEqual(["open", undefined, false]);
+        for (const reply of [await delegate("writer", "two"), await lead("send", { role: "writer", message: "more" })]) expect(reply.isError).toBe(true);
+        expect([starts().length, followUps().length, fake.dispatches.size]).toEqual([1, turn === "rework" ? 1 : 0, n]);
+        fake.handIn(n, "Answered");
+        await sweep();
+        expect([rows().at(-1)!.stage, rows().at(-1)!.result]).toEqual(["done", "Answered"]);
+      });
+    }
+  }
+
+  it("fifth review: a permission prompt from a lost row's member shows as one", async () => {
+    await delegate("writer");
+    await rested(await missed(1), "blocked");
+    expect([rows()[0]!.stage, member("writer").state]).toEqual(["open", "attention"]);
+  });
+
+  it("fifth review: at work again while Orca still knows nothing of it, the row is open and says so", async () => {
+    await delegate("writer");
+    fake.ends(1);
+    await sweep();
+    const agentId = member("writer").agentId;
+    fake.dispatches.delete("ctx_1");
+    await sweep();
+    expect([rows()[0]!.stage, rows()[0]!.silent]).toEqual(["lost", true]);
+    await rested(agentId, "working");
+    expect([rows()[0]!.stage, rows()[0]!.note, rows()[0]!.silent, runFinished(run())]).toEqual(["open", gone, undefined, false]);
+    expect((await lead("close")).text).toContain("writer still work");
+    for (const reply of [await delegate("writer", "Again"), await lead("send", { role: "writer", message: "Again" })]) expect(reply.text).toContain("close it in Orca's window");
+    expect([starts().length, followUps().length]).toEqual([1, 0]);
+  });
+
+  it("fifth review: with its chat closed the row stays lost, is not written again, and the role starts anew", async () => {
+    await delegate("writer");
+    fake.dispatches.delete("ctx_1");
+    fake.sessions.get("s1")!.closed = true;
+    await sweep();
+    await sweep();
+    const saves = vi.spyOn(store as unknown as { save: (id: string) => Promise<void> }, "save");
+    for (let i = 0; i < 3; i++) await sweep();
+    expect([rows()[0]!.stage, saves.mock.calls.length]).toEqual(["lost", 0]);
+    expect((await delegate("writer", "Again")).text).toContain("started");
+    expect(starts()).toHaveLength(2);
+  });
+
+  it("fifth review: Orca knowing nothing for a while, as after its restart, loses none of three members", async () => {
+    for (const role of ["writer", "checker", "drawer"]) await delegate(role);
+    const asked = starts().length;
+    fake.ends(1);
+    fake.ends(2);
+    const known = new Map(fake.dispatches);
+    fake.dispatches.clear();
+    await sweep();
+    expect(rows().map((row) => [row.stage, row.note])).toEqual([["lost", undefined], ["lost", undefined], ["open", gone]]);
+    fake.dispatches = known;
+    await lead("status");
+    expect(rows().map((row) => [row.stage, row.note])).toEqual([["open", undefined], ["open", undefined], ["open", undefined]]);
+    for (const n of [1, 2, 3]) fake.handIn(n, `Result ${n}`);
+    await sweep();
+    expect([rows().map((row) => row.result), starts().length]).toEqual([["Result 1", "Result 2", "Result 3"], asked]);
   });
 });
 
